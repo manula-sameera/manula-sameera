@@ -1,53 +1,12 @@
-// Generates assets/stats-dark.svg and assets/stats-light.svg from the GitHub
+// Generates assets/stats-wide.svg and assets/stats-tall.svg from the GitHub
 // GraphQL API. No dependencies — Node >= 20. Requires GITHUB_TOKEN in env.
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BUND, C, measure, plotRect, View } from "./lib/draw.mjs";
+import { centroid, chord, inset, proportionalCells, roundedPath, terraces, touching } from "./lib/fields.mjs";
 
 const LOGIN = "manula-sameera";
-const TOKEN = process.env.GITHUB_TOKEN;
-if (!TOKEN) {
-  console.error("GITHUB_TOKEN is not set");
-  process.exit(1);
-}
 
-const OUT = join(dirname(fileURLToPath(import.meta.url)), "..", "assets");
-
-const MONO = `ui-monospace,'Cascadia Code','JetBrains Mono','Fira Code',Consolas,monospace`;
-const SANS = `-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif`;
-
-const THEMES = {
-  dark: {
-    bg: "#050510",
-    bg2: "#0a0a18",
-    panel: "rgba(255,255,255,0.04)",
-    border: "rgba(255,255,255,0.12)",
-    borderSoft: "rgba(255,255,255,0.08)",
-    text: "#f3f1ff",
-    text2: "#c8c6e2",
-    text3: "#a8a4ce",
-    accA: "#c39bff",
-    accB: "#7cc1ff",
-    orbOpacity: 0.28,
-    grainOpacity: 0.05,
-  },
-  light: {
-    bg: "#f7f6fc",
-    bg2: "#efedf8",
-    panel: "rgba(255,255,255,0.65)",
-    border: "rgba(17,16,42,0.14)",
-    borderSoft: "rgba(17,16,42,0.09)",
-    text: "#11102a",
-    text2: "#3f3c60",
-    text3: "#6f6b92",
-    accA: "#8257d8",
-    accB: "#2b7fd9",
-    orbOpacity: 0.15,
-    grainOpacity: 0.04,
-  },
-};
-
-async function fetchStats() {
+async function fetchStats(token) {
   const query = `query($login: String!) {
     user(login: $login) {
       followers { totalCount }
@@ -57,7 +16,7 @@ async function fetchStats() {
         nodes {
           stargazerCount
           languages(first: 10, orderBy: { field: SIZE, direction: DESC }) {
-            edges { size node { name color } }
+            edges { size node { name } }
           }
         }
       }
@@ -67,7 +26,7 @@ async function fetchStats() {
   const res = await fetch("https://api.github.com/graphql", {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${TOKEN}`,
+      Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
       "User-Agent": LOGIN,
     },
@@ -86,16 +45,13 @@ async function fetchStats() {
   for (const repo of repos) {
     for (const { size, node } of repo.languages.edges) {
       if (EXCLUDED_LANGS.has(node.name)) continue;
-      const cur = langBytes.get(node.name) ?? { size: 0, color: node.color };
-      cur.size += size;
-      langBytes.set(node.name, cur);
+      langBytes.set(node.name, (langBytes.get(node.name) ?? 0) + size);
     }
   }
-  const totalBytes = [...langBytes.values()].reduce((s, l) => s + l.size, 0);
+  const totalBytes = [...langBytes.values()].reduce((s, size) => s + size, 0);
   const languages = [...langBytes.entries()]
-    .map(([name, { size, color }]) => ({
+    .map(([name, size]) => ({
       name,
-      color: color ?? "#8257d8",
       pct: totalBytes ? (size / totalBytes) * 100 : 0,
     }))
     .sort((a, b) => b.pct - a.pct)
@@ -111,84 +67,91 @@ async function fetchStats() {
   };
 }
 
-function render(t, stats) {
-  const W = 1200, H = 268, padX = 48;
-  const blocks = [
-    [stats.contributions, "contributions / past year"],
-    [stats.repoCount, "repositories"],
-    [stats.stars, "stars earned"],
-    [stats.followers, "followers"],
+const COLORS = [C.ripe, C.young, C.water, C.lotus, C.sprout];
+
+/** A field of plots, each as large as its language's share of the code. */
+function drawLanguages(view, languages, { x, y, w, h, name, pct }) {
+  // A plot under 5% is too small for its label, so those join "Other"
+  const large = languages.filter((l) => l.pct >= 5);
+  const rest = 100 - large.reduce((sum, l) => sum + l.pct, 0);
+  const plots = rest >= 3 ? [...large, { name: "Other", pct: rest }] : large;
+  if (!plots.length) return;
+  const total = plots.reduce((sum, l) => sum + l.pct, 0);
+  const polygons = proportionalCells(plots.map((l) => l.pct / total), w, h);
+
+  // Neighbours never share a colour while there is another one to pick
+  const colors = [];
+  polygons.forEach((polygon, i) => {
+    const taken = colors.filter((_, j) => touching(polygon, polygons[j]) || touching(polygons[j], polygon));
+    const uses = (c) => colors.filter((used) => used === c).length;
+    const free = COLORS.filter((c) => !taken.includes(c));
+    colors.push((free.length ? free : [...COLORS]).sort((a, b) => uses(a) - uses(b))[0]);
+  });
+
+  view.add(`<g transform="translate(${x} ${y})">`);
+  polygons.forEach((polygon, i) => {
+    const plot = inset(polygon, BUND / 2);
+    if (!plot.length) return;
+    view.path(roundedPath(plot, 24), colors[i]);
+    view.lines(terraces(plot, 12, 0.75), { width: 1.1 });
+    const cy = centroid(plot)[1];
+    // Centre the label on the space at its own height, and shrink it if that is narrow
+    const [left, right] = chord(plot, cy);
+    const cx = (left + right) / 2;
+    const k = Math.min(1, (right - left - 24) / measure(plots[i].name, name, "display"));
+    const label = { anchor: "middle", back: colors[i], clip: view.clip(roundedPath(plot, 24)) };
+    view.text(plots[i].name, cx, cy + 2, { size: name * k, face: "display", ...label });
+    view.text(`${plots[i].pct.toFixed(1)}%`, cx, cy + 2 + pct * 1.3, { size: pct, face: "medium", ...label });
+  });
+  view.add("</g>");
+}
+
+export function render(stats) {
+  const plural = (count, one, many) => (count === 1 ? one : many);
+  const contributions = stats.contributions.toLocaleString("en-US");
+  const rows = [
+    [stats.repoCount, plural(stats.repoCount, "repository", "repositories")],
+    [stats.stars, plural(stats.stars, "star", "stars")],
+    [stats.followers, plural(stats.followers, "follower", "followers")],
   ];
-  const colW = (W - padX * 2) / blocks.length;
+  const summary =
+    `${contributions} contributions in the past year. ${rows.map((r) => r.join(" ")).join(", ")}. ` +
+    `Languages: ${stats.languages.map((l) => `${l.name} ${l.pct.toFixed(1)}%`).join(", ")}.`;
+  const light = { fill: C.homeText };
 
-  const statSvg = blocks
-    .map(([num, label], i) => {
-      const x = padX + colW * i;
-      return (
-        `<text x="${x}" y="124" font-family="${SANS}" font-size="34" font-weight="700" fill="${t.text}">${num}</text>` +
-        `<text x="${x}" y="148" font-family="${MONO}" font-size="12" fill="${t.text3}">${label}</text>`
-      );
-    })
-    .join("\n    ");
+  const wide = new View(840, 340, summary);
+  wide.path(plotRect(2, 2, 296, 336, [4, 4, 40, 4]), C.home);
+  wide.text(contributions, 28, 84, { size: 72, face: "display", ...light });
+  wide.text("contributions in the past year", 28, 114, { size: 16, ...light });
+  rows.forEach(([count, name], i) => {
+    const y = 196 + i * 48;
+    wide.text(String(count), 28, y, { size: 40, face: "display", ...light });
+    wide.text(name, 104, y, { size: 16, ...light });
+  });
+  drawLanguages(wide, stats.languages, { x: 300, y: 0, w: 540, h: 340, name: 23, pct: 14.5 });
+  wide.save("stats-wide");
 
-  // language bar
-  const barY = 184, barH = 10, barW = W - padX * 2;
-  let x = padX;
-  let barSvg = `<clipPath id="bar"><rect x="${padX}" y="${barY}" width="${barW}" height="${barH}" rx="${barH / 2}"/></clipPath><g clip-path="url(#bar)">`;
-  for (const lang of stats.languages) {
-    const w = (lang.pct / 100) * barW;
-    barSvg += `<rect x="${x}" y="${barY}" width="${w}" height="${barH}" fill="${lang.color}"/>`;
-    x += w;
+  const tall = new View(390, 652, summary);
+  tall.path(plotRect(2, 2, 386, 226, [4, 4, 40, 4]), C.home);
+  tall.text(contributions, 24, 80, { size: 72, face: "display", ...light });
+  tall.text("contributions in the past year", 24, 110, { size: 17, ...light });
+  rows.forEach(([count, name], i) => {
+    const x = 24 + i * 122;
+    tall.text(String(count), x, 176, { size: 40, face: "display", ...light });
+    tall.text(name, x, 200, { size: 17, ...light });
+  });
+  drawLanguages(tall, stats.languages, { x: 0, y: 230, w: 390, h: 420, name: 24, pct: 15.5 });
+  tall.save("stats-tall");
+}
+
+// Run directly, not imported
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const token = process.env.GITHUB_TOKEN;
+  if (!token) {
+    console.error("GITHUB_TOKEN is not set");
+    process.exit(1);
   }
-  barSvg += `<rect x="${x}" y="${barY}" width="${Math.max(0, padX + barW - x)}" height="${barH}" fill="${t.panel}"/></g>`;
-
-  // legend
-  let lx = padX;
-  const legendSvg = stats.languages
-    .map((lang) => {
-      const label = `${lang.name} ${lang.pct.toFixed(1)}%`;
-      const item =
-        `<circle cx="${lx + 5}" cy="${barY + 40}" r="4" fill="${lang.color}"/>` +
-        `<text x="${lx + 16}" y="${barY + 44.5}" font-family="${MONO}" font-size="13" fill="${t.text2}">${label}</text>`;
-      lx += 16 + label.length * 7.9 + 26;
-      return item;
-    })
-    .join("\n    ");
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="GitHub stats for ${LOGIN}">
-  <defs>
-    <clipPath id="frame"><rect width="${W}" height="${H}" rx="16"/></clipPath>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="${t.bg}"/><stop offset="1" stop-color="${t.bg2}"/>
-    </linearGradient>
-    <radialGradient id="oa" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="${t.accA}" stop-opacity="${t.orbOpacity}"/><stop offset="1" stop-color="${t.accA}" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="ob" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="${t.accB}" stop-opacity="${t.orbOpacity}"/><stop offset="1" stop-color="${t.accB}" stop-opacity="0"/>
-    </radialGradient>
-    <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter>
-  </defs>
-  <g clip-path="url(#frame)">
-    <rect width="${W}" height="${H}" fill="url(#bg)"/>
-    <circle cx="120" cy="${H + 40}" r="300" fill="url(#oa)"/>
-    <circle cx="1120" cy="-40" r="320" fill="url(#ob)"/>
-    <rect width="${W}" height="${H}" filter="url(#grain)" opacity="${t.grainOpacity}"/>
-    <text x="${padX}" y="52" font-family="${MONO}" font-size="13" letter-spacing="2" fill="${t.text3}">02 / GITHUB</text>
-    <line x1="${padX}" y1="64" x2="${W - padX}" y2="64" stroke="${t.borderSoft}"/>
-    ${statSvg}
-    ${barSvg}
-    ${legendSvg}
-    <rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="15.5" fill="none" stroke="${t.border}"/>
-  </g>
-</svg>
-`;
+  const stats = await fetchStats(token);
+  render(stats);
+  console.log(JSON.stringify(stats, null, 2));
 }
-
-const stats = await fetchStats();
-mkdirSync(OUT, { recursive: true });
-for (const key of ["dark", "light"]) {
-  writeFileSync(join(OUT, `stats-${key}.svg`), render(THEMES[key], stats));
-  console.log(`wrote stats-${key}.svg`);
-}
-console.log(JSON.stringify(stats, null, 2));
